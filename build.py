@@ -17,7 +17,7 @@ from typing import Any, NoReturn
 
 try:
     import markdown
-    from PIL import ExifTags, Image, ImageOps
+    from PIL import Image, ImageOps
 except ImportError as exc:
     sys.exit(f"Missing dependency ({exc.name}). Run: python -m pip install -r requirements.txt")
 
@@ -27,9 +27,11 @@ ROOT = Path(__file__).resolve().parent
 CONTENT = ROOT / "content"
 BLOGS_DIR = CONTENT / "blogs"
 PAGES_DIR = CONTENT / "pages"
-PHOTOS_DIR = CONTENT / "gallery" / "photos"
-ENTRIES_DIR = CONTENT / "gallery" / "entries"
+GALLERY_DIR = CONTENT / "gallery"
+GALLERY_MANIFEST = GALLERY_DIR / "index.md"
+PHOTOS_DIR = GALLERY_DIR / "photos"
 ASSETS_DIR = ROOT / "assets"
+MEDIA_DIR = ASSETS_DIR / "media"
 DIST_DIR = ROOT / "dist"
 
 SITE_NAME = "Kal's Commonplace"
@@ -37,8 +39,7 @@ CONTACT_EMAIL = "vitug.cvwilhelm@gmail.com"
 MARKDOWN_EXTENSIONS = ["fenced_code", "tables", "sane_lists"]
 BLOG_FILENAME_RE = re.compile(r"(\d{4}-\d{2}-\d{2})-([a-z0-9]+(?:-[a-z0-9]+)*)")
 SLUG_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
-PHOTO_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-")
-EXIF_DATE_FORMATS = ("%Y:%m:%d %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y:%m:%d", "%Y-%m-%d")
+MD_IMAGE_SRC_RE = re.compile(r'(<img\b[^>]*?\bsrc=")([^"]+)(")', re.IGNORECASE)
 
 # gallery rows aim for this geometry (px) on desktop
 ROW_WIDTH = 1080
@@ -84,11 +85,11 @@ def rel(path: Path) -> str:
 
 
 def check_source_layout() -> None:
-    folders = (BLOGS_DIR, PAGES_DIR, PHOTOS_DIR, ENTRIES_DIR, ASSETS_DIR)
+    folders = (BLOGS_DIR, PAGES_DIR, PHOTOS_DIR, ASSETS_DIR, MEDIA_DIR)
     missing = [rel(folder) for folder in folders if not folder.is_dir()]
     if missing:
         fail("missing source folders: " + ", ".join(missing))
-    for required in (PAGES_DIR / "about.md", ASSETS_DIR / "style.css"):
+    for required in (PAGES_DIR / "about.md", GALLERY_MANIFEST, ASSETS_DIR / "style.css"):
         if not required.is_file():
             fail(f"missing file: {rel(required)}")
 
@@ -159,6 +160,18 @@ def blog_date(value: Any, path: Path) -> dt.date:
     fail(f"{rel(path)}: date must be a valid YYYY-MM-DD date")
 
 
+def parse_manifest_date(raw: str, line_no: int) -> dt.date | None:
+    value = raw.strip()
+    if not value:
+        return None
+    for fmt in ("%m-%d-%Y", "%Y-%m-%d"):
+        try:
+            return dt.datetime.strptime(value, fmt).date()
+        except ValueError:
+            continue
+    fail(f"{rel(GALLERY_MANIFEST)}:{line_no}: invalid date {value!r} (use MM-DD-YYYY)")
+
+
 def read_blog(path: Path) -> Blog:
     where = rel(path)
     match = BLOG_FILENAME_RE.fullmatch(path.stem)
@@ -217,35 +230,6 @@ def load_blogs() -> list[Blog]:
     return sorted(published, key=lambda blog: (blog.date, blog.slug), reverse=True)
 
 
-def exif_date(image: Image.Image) -> dt.date | None:
-    tag_id = ExifTags.Base.DateTimeOriginal
-    try:
-        exif = image.getexif()
-        raw = exif.get(tag_id) or exif.get_ifd(ExifTags.IFD.Exif).get(tag_id)
-    except Exception:
-        return None
-    if not raw:
-        return None
-    if isinstance(raw, bytes):
-        raw = raw.decode("ascii", errors="ignore")
-    for fmt in EXIF_DATE_FORMATS:
-        try:
-            return dt.datetime.strptime(str(raw).strip(), fmt).date()
-        except ValueError:
-            continue
-    return None
-
-
-def filename_date(name: str) -> dt.date | None:
-    match = PHOTO_DATE_RE.match(name)
-    if match is None:
-        return None
-    try:
-        return dt.date.fromisoformat(match.group(1))
-    except ValueError:
-        fail(f"photo filename has an invalid date: {name}")
-
-
 def photo_files() -> dict[str, Path]:
     files = {}
     for path in sorted(PHOTOS_DIR.iterdir()):
@@ -257,53 +241,70 @@ def photo_files() -> dict[str, Path]:
             fail(f"unsupported gallery file {rel(path)}, use one of {', '.join(sorted(IMAGE_EXTENSIONS))}")
         if not SLUG_RE.fullmatch(path.stem):
             fail(f"bad photo filename {path.name}: lowercase letters, numbers and hyphens only")
-        if path.stem in files:
-            fail(f"two photos share the name {path.stem!r}: {files[path.stem].name} and {path.name}")
-        files[path.stem] = path
-    return files
-
-
-def entry_files() -> dict[str, Path]:
-    files = {}
-    for path in sorted(ENTRIES_DIR.iterdir()):
-        if path.name in (".gitkeep", "_template.md"):
-            continue
-        if path.is_dir():
-            fail(f"{path.name}: folders aren't supported in content/gallery/entries/")
-        if path.suffix != ".md" or not SLUG_RE.fullmatch(path.stem):
-            fail(f"bad photo entry filename {path.name}, want <photo-name>.md")
-        files[path.stem] = path
+        if path.name in files:
+            fail(f"duplicate photo filename {path.name!r}")
+        files[path.name] = path
     return files
 
 
 def load_photos() -> list[Photo]:
     images = photo_files()
-    entries = entry_files()
+    meta, body = read_front_matter(GALLERY_MANIFEST)
 
-    missing = sorted(images.keys() - entries.keys())
-    orphans = sorted(entries.keys() - images.keys())
-    if missing:
-        fail("no entry in content/gallery/entries/ for: " + ", ".join(f"{slug}.md" for slug in missing))
-    if orphans:
-        fail("entries with no photo in content/gallery/photos/: " + ", ".join(f"{slug}.md" for slug in orphans))
+    invert_order = meta.get("invert_order", False)
+    if not isinstance(invert_order, bool):
+        fail(f"{rel(GALLERY_MANIFEST)}: invert_order must be true or false")
 
-    photos = []
-    for slug, image_path in sorted(images.items()):
-        entry = entries[slug]
-        meta, description = read_front_matter(entry)
-        title = get_title(meta, entry)
+    entries: list[tuple[str, str, str, dt.date | None]] = []
+    for line_no, raw_line in enumerate(body.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("- "):
+            line = line[2:].strip()
+        parts = [part.strip() for part in line.split("|")]
+        if len(parts) not in (3, 4):
+            fail(
+                f"{rel(GALLERY_MANIFEST)}:{line_no}: expected "
+                "'filename | title | subtitle | MM-DD-YYYY'"
+            )
+        filename, title, subtitle = parts[0], parts[1], parts[2]
+        date_str = parts[3] if len(parts) == 4 else ""
+        if not filename:
+            fail(f"{rel(GALLERY_MANIFEST)}:{line_no}: missing photo filename")
+        if not title:
+            fail(f"{rel(GALLERY_MANIFEST)}:{line_no}: missing photo title")
+        taken = parse_manifest_date(date_str, line_no)
+        entries.append((filename, title, subtitle, taken))
+
+    if invert_order:
+        entries.reverse()
+
+    photos: list[Photo] = []
+    seen_slugs: set[str] = set()
+    for filename, title, subtitle, taken in entries:
+        image_path = images.get(filename)
+        if image_path is None:
+            fail(f"{rel(GALLERY_MANIFEST)}: photo {filename!r} not found in content/gallery/photos/")
+        slug = image_path.stem
+        if slug in seen_slugs:
+            fail(f"{rel(GALLERY_MANIFEST)}: duplicate photo slug {slug!r}")
+        seen_slugs.add(slug)
 
         try:
             with Image.open(image_path) as image:
                 image.load()
-                taken = exif_date(image)
                 width, height = ImageOps.exif_transpose(image).size
         except Exception as exc:
             fail(f"couldn't read photo {image_path.name}: {exc}")
         if width < 1 or height < 1:
             fail(f"{image_path.name}: image has no size")
-        taken = taken or filename_date(image_path.name)
 
+        description_html = (
+            markdown.markdown(subtitle, extensions=MARKDOWN_EXTENSIONS, output_format="html5")
+            if subtitle
+            else ""
+        )
         photos.append(
             Photo(
                 title=title,
@@ -312,12 +313,10 @@ def load_photos() -> list[Photo]:
                 taken=taken,
                 width=width,
                 height=height,
-                # note: markdown's default xhtml output here, to_html() uses html5
-                description_html=markdown.markdown(description, extensions=MARKDOWN_EXTENSIONS),
+                description_html=description_html,
             )
         )
 
-    photos.sort(key=lambda photo: (photo.taken or dt.date.min, photo.slug), reverse=True)
     return photos
 
 
@@ -332,8 +331,29 @@ def asset_url(src: str, path: str) -> str:
     return posixpath.relpath(path, src)
 
 
-def to_html(text: str) -> str:
-    return markdown.markdown(text, extensions=MARKDOWN_EXTENSIONS, output_format="html5")
+def render_blog_body(text: str, page: str, used_media: set[str]) -> str:
+    rendered = markdown.markdown(text, extensions=MARKDOWN_EXTENSIONS, output_format="html5")
+
+    def replace_src(match: re.Match[str]) -> str:
+        prefix, src, suffix = match.groups()
+        if re.match(r"^(?:[a-z]+:|//|#|/)", src, re.IGNORECASE):
+            return match.group(0)
+        normalized = posixpath.normpath(src.lstrip("./"))
+        for candidate_prefix in ("assets/media/", "media/"):
+            if normalized.startswith(candidate_prefix):
+                filename = normalized[len(candidate_prefix) :]
+                break
+        else:
+            filename = normalized
+
+        media_file = MEDIA_DIR / filename
+        if not media_file.is_file():
+            fail(f"blog image {src!r} not found in assets/media/")
+        used_media.add(filename)
+        resolved = asset_url(page, "assets/media/" + filename)
+        return f"{prefix}{resolved}{suffix}"
+
+    return MD_IMAGE_SRC_RE.sub(replace_src, rendered)
 
 
 def date_html(date: dt.date) -> str:
@@ -516,6 +536,7 @@ def write_thumbnail(photo: Photo, destination: Path) -> None:
 def generate_site(stage: Path, blogs: list[Blog], photos: list[Photo]) -> None:
     by_tag = group_by_tag(blogs)
     rows = gallery_rows(photos)
+    used_media: set[str] = set()
 
     assets = stage / "assets"
     assets.mkdir(exist_ok=True)
@@ -539,14 +560,24 @@ def generate_site(stage: Path, blogs: list[Blog], photos: list[Photo]) -> None:
         if blog.tags:
             links = " ".join(f'<a href="{page_url(page, "tags/" + tag)}">#{tag}</a>' for tag in blog.tags)
             tags = f'<p class="article-tags">{links}</p>'
+        body_html = render_blog_body(blog.body, page, used_media)
         body = f"""<article class="article">
 <h1>{html.escape(blog.title)}</h1>
 <p class="article-date">{date_html(blog.date)}</p>
-<div class="article-body">{to_html(blog.body)}</div>
+<div class="article-body">{body_html}</div>
 {tags}
 <p class="return-link"><a href="{page_url(page, '.')}">Return to blogs</a></p>
 </article>"""
         write_page(stage, page, blog.title, body)
+
+    if used_media:
+        out_media = assets / "media"
+        out_media.mkdir(parents=True, exist_ok=True)
+        for filename in sorted(used_media):
+            src = MEDIA_DIR / filename
+            dst = out_media / filename
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
 
     heading = f"All tags ({len(by_tag)})"
     write_page(stage, "tags", heading, f"<h1>{heading}</h1>\n{tag_index(by_tag)}")
@@ -555,7 +586,11 @@ def generate_site(stage: Path, blogs: list[Blog], photos: list[Photo]) -> None:
         heading = f"#{tag} ({len(by_tag[tag])})"
         write_page(stage, page, heading, f"<h1>{html.escape(heading)}</h1>\n{blog_list(by_tag[tag], page)}")
 
-    about = to_html((PAGES_DIR / "about.md").read_text(encoding="utf-8"))
+    about = markdown.markdown(
+        (PAGES_DIR / "about.md").read_text(encoding="utf-8"),
+        extensions=MARKDOWN_EXTENSIONS,
+        output_format="html5",
+    )
     email = html.escape(CONTACT_EMAIL)
     write_page(
         stage,
