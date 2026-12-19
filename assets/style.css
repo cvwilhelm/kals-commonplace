@@ -1,10 +1,10 @@
 :root {
   color-scheme: dark;
-  --background: #0F0F0F;
-  --text: #eaeaea;
-  --secondary: #bbbbbb;
-  --muted: #a6a6a6;
-  --link: #8bb0dc;
+  --background: #171614;
+  --text: #e8e4dc;
+  --secondary: #b8b2a6;
+  --muted: #9a9488;
+  --link: #c9a982;
   --content-width: 620px;
   --article-width: 620px;
   --page-gutter: clamp(1.25rem, 4vw, 3rem);
